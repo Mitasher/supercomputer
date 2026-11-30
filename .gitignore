@@ -1,0 +1,19 @@
+/bin/
+__pycache__/
+*.py[cod]
+/.venv/
+/slurm-*.out
+/smoke.tsp
+/results/**/*.log
+/results/**/*.csv.*
+/results/quick/
+/results/variants/
+/results/video/
+/results/video-demo/
+/results/docker/
+/* - Visual Studio Code *.mp4
+!/speedup.png - labs - Visual Studio Code 2026-11-30 21-57-11.mp4
+/РАЗБОР_КОДА.txt
+lab1_komandy (1).txt
+задание.txt
+cod.md

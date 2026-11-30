@@ -1,0 +1,190 @@
+import argparse
+import math
+import re
+import sys
+from array import array
+
+import numpy as np
+
+from mpi_transport import MpiTransport
+
+
+UINT64_MAX = (1 << 64) - 1
+INT_MAX = np.iinfo(np.intc).max
+
+
+def unsigned(text):
+    if not re.fullmatch(r"[0-9]+", text) or int(text) > UINT64_MAX:
+        raise argparse.ArgumentTypeError("expected an unsigned 64-bit integer")
+    return int(text)
+
+
+def seed_value(text):
+    if not re.fullmatch(r"[+-]?[0-9]+", text):
+        raise argparse.ArgumentTypeError("expected an integer seed")
+    value = int(text)
+    if not -(1 << 63) <= value <= UINT64_MAX:
+        raise argparse.ArgumentTypeError("seed is outside the 64-bit range")
+    return value & UINT64_MAX
+
+
+def read_options():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--input", required=True)
+    for name in ("iters", "sync"):
+        parser.add_argument(f"--{name}", type=unsigned, required=True)
+    parser.add_argument("--seed", type=seed_value, required=True)
+    for name in ("t0", "tend"):
+        parser.add_argument(f"--{name}", type=float, required=True)
+    options = parser.parse_args()
+    if not options.iters or not options.sync or not math.isfinite(options.t0) or not 0 < options.tend <= options.t0:
+        parser.error("iterations and sync must be positive, and 0 < tend <= t0 < inf")
+    return options
+
+
+def read_matrix(path):
+    with open(path, encoding="utf-8") as source:
+        n = int(source.readline())
+        if not 3 <= n <= INT_MAX:
+            raise ValueError("invalid number of cities")
+        points = np.empty((n, 2), dtype=np.float64)
+        for i in range(n):
+            identifier, x, y = source.readline().split()
+            int(identifier)
+            points[i] = float(x), float(y)
+        if any(line.strip() for line in source):
+            raise ValueError("unexpected data after the last city")
+    if not np.isfinite(points).all():
+        raise ValueError("expected finite coordinates")
+    matrix = np.empty((n, n), dtype=np.float64)
+    with np.errstate(over="raise", invalid="raise"):
+        for i, (x, y) in enumerate(points):
+            distances = np.hypot(points[i + 1 :, 0] - x, points[i + 1 :, 1] - y)
+            matrix[i, i] = 0
+            matrix[i, i + 1 :] = matrix[i + 1 :, i] = distances
+    if matrix.max() > sys.float_info.max / n:
+        raise ValueError("distances overflow float64")
+    return matrix.ravel()
+
+
+def next_random(state):
+    state ^= (state << 13) & UINT64_MAX
+    state ^= state >> 7
+    return state ^ ((state << 17) & UINT64_MAX)
+
+
+class Chain:
+    def __init__(self, n, distances, seed, budget):
+        self.n = n
+        self.distances = distances
+        self.state = seed or 0x9E3779B97F4A7C15
+        self.budget = budget
+        self.completed = 0
+        self.tour = list(range(n))
+        for i in range(n - 1, 1, -1):
+            self.state = next_random(self.state)
+            j = 1 + self.state % i
+            self.tour[i], self.tour[j] = self.tour[j], self.tour[i]
+        self.best = self.tour.copy()
+        self.energy = self.best_energy = self.length(self.tour)
+
+    def length(self, tour):
+        n, distances = self.n, self.distances
+        length = distances[tour[-1] * n + tour[0]]
+        for i in range(1, n):
+            length += distances[tour[i - 1] * n + tour[i]]
+        return length
+
+    def anneal(self, sync, log_t0, log_ratio):
+        n, distances = self.n, self.distances
+        tour, best = self.tour, self.best
+        state, energy, best_energy = self.state, self.energy, self.best_energy
+        budget = self.budget
+        limit = min(self.completed + sync, budget)
+        random_step, exp = next_random, math.exp
+        for step in range(self.completed, limit):
+            state = random_step(state)
+            i = 1 + state % (n - 1)
+            state = random_step(state)
+            j = 1 + state % (n - 2)
+            if j >= i:
+                j += 1
+            if i > j:
+                i, j = j, i
+            a, b, c, d = tour[i - 1] * n, tour[i] * n, tour[j], tour[(j + 1) % n]
+            delta = (distances[a + c] - distances[a + tour[i]]) + (
+                distances[b + d] - distances[c * n + d]
+            )
+            if delta >= 0:
+                temperature = exp(log_t0 + log_ratio * (step / budget))
+                state = random_step(state)
+                if (state >> 11) * (2.0 ** -53) >= exp(-delta / temperature):
+                    continue
+            tour[i : j + 1] = tour[j : i - 1 : -1]
+            energy += delta
+            if energy < best_energy:
+                best[:] = tour
+                best_energy = energy
+        self.state, self.completed = state, limit
+        self.energy, self.best_energy = self.length(tour), self.length(best)
+        if self.energy < self.best_energy:
+            best[:] = tour
+            self.best_energy = self.energy
+
+    def adopt(self, length, route):
+        if length < self.best_energy:
+            self.tour[:] = self.best[:] = route
+            self.energy = self.best_energy = length
+
+
+def run(mpi, options):
+    rank, workers = mpi.rank, mpi.size
+    distances = read_matrix(options.input) if rank == 0 else None
+    size = array("i", [math.isqrt(distances.size) if rank == 0 else 0])
+    mpi.broadcast_ints(size)
+    n = size[0]
+    if rank != 0:
+        distances = np.empty(n * n, dtype=np.float64)
+    for offset in range(0, distances.size, INT_MAX):
+        mpi.broadcast_doubles(distances[offset : offset + INT_MAX])
+    best_route = array("i", [0]) * n
+    per_rank, remainder = divmod(options.iters, workers)
+    largest = per_rank + bool(remainder)
+    rounds = (largest - 1) // options.sync + 1
+    log_t0 = math.log(options.t0)
+    log_ratio = math.log(options.tend) - log_t0
+
+    mpi.barrier()
+    start = mpi.wtime()
+    chain = Chain(n, memoryview(distances), (options.seed + rank) & UINT64_MAX, per_rank + (rank < remainder))
+    for _ in range(rounds):
+        chain.anneal(options.sync, log_t0, log_ratio)
+        length, owner = mpi.minloc(chain.best_energy)
+        if rank == owner:
+            best_route[:] = array("i", chain.best)
+        mpi.broadcast_ints(best_route, owner)
+        chain.adopt(length, best_route)
+    elapsed = mpi.max_time(mpi.wtime() - start)
+    if rank == 0:
+        print(f"IMPL=py_mpi PROCS={workers} N={n} ITERS={options.iters} BEST_DIST={length:.6f} TIME_SEC={elapsed:.6f}")
+
+
+def main():
+    options = read_options()
+    try:
+        mpi = MpiTransport()
+    except (OSError, RuntimeError) as error:
+        print(error, file=sys.stderr, flush=True)
+        return 1
+    try:
+        run(mpi, options)
+    except (Exception, KeyboardInterrupt) as error:
+        print(f"rank {mpi.rank}: {error}", file=sys.stderr, flush=True)
+        mpi.abort(1)
+        return 1
+    mpi.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
