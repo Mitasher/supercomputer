@@ -33,7 +33,7 @@ def read_measurements(path):
                 raise ValueError(f"invalid measurement: {row}; increase iterations if the time rounded to zero")
             if not math.isfinite(distance) or distance < 0:
                 raise ValueError(f"invalid route length: {distance}")
-            workloads.add((int(row["n"]), int(row["iters"]), *(row.get(key) for key in ("sync", "t0", "tend", "seed"))))
+            workloads.add((int(row["n"]), int(row["iters"]), *(row.get(key) for key in ("sync", "t0", "tend", "seed", "chains"))))
             runs[impl][workers].append(Measurement(elapsed, distance))
     if len(workloads) != 1:
         raise ValueError("the CSV must contain measurements for exactly one workload")

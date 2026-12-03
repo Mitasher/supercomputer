@@ -33,12 +33,15 @@ def read_options():
     parser.add_argument("--input", required=True)
     for name in ("iters", "sync"):
         parser.add_argument(f"--{name}", type=unsigned, required=True)
+    parser.add_argument("--chains", type=unsigned)
     parser.add_argument("--seed", type=seed_value, required=True)
     for name in ("t0", "tend"):
         parser.add_argument(f"--{name}", type=float, required=True)
     options = parser.parse_args()
     if not options.iters or not options.sync or not math.isfinite(options.t0) or not 0 < options.tend <= options.t0:
         parser.error("iterations and sync must be positive, and 0 < tend <= t0 < inf")
+    if options.chains is not None and not 1 <= options.chains <= INT_MAX:
+        parser.error("invalid chain count")
     return options
 
 
@@ -61,7 +64,8 @@ def read_matrix(path):
         for i, (x, y) in enumerate(points):
             distances = np.hypot(points[i + 1 :, 0] - x, points[i + 1 :, 1] - y)
             matrix[i, i] = 0
-            matrix[i, i + 1 :] = matrix[i + 1 :, i] = distances
+            matrix[i, i + 1 :] = distances
+            matrix[i + 1 :, i] = distances
     if matrix.max() > sys.float_info.max / n:
         raise ValueError("distances overflow float64")
     return matrix.ravel()
@@ -86,7 +90,8 @@ class Chain:
             j = 1 + self.state % i
             self.tour[i], self.tour[j] = self.tour[j], self.tour[i]
         self.best = self.tour.copy()
-        self.energy = self.best_energy = self.length(self.tour)
+        self.energy = self.length(self.tour)
+        self.best_energy = self.energy
 
     def length(self, tour):
         n, distances = self.n, self.distances
@@ -96,9 +101,13 @@ class Chain:
         return length
 
     def anneal(self, sync, log_t0, log_ratio):
-        n, distances = self.n, self.distances
-        tour, best = self.tour, self.best
-        state, energy, best_energy = self.state, self.energy, self.best_energy
+        n = self.n
+        distances = self.distances
+        tour = self.tour
+        best = self.best
+        state = self.state
+        energy = self.energy
+        best_energy = self.best_energy
         budget = self.budget
         limit = min(self.completed + sync, budget)
         random_step, exp = next_random, math.exp
@@ -111,59 +120,97 @@ class Chain:
                 j += 1
             if i > j:
                 i, j = j, i
-            a, b, c, d = tour[i - 1] * n, tour[i] * n, tour[j], tour[(j + 1) % n]
-            delta = (distances[a + c] - distances[a + tour[i]]) + (
-                distances[b + d] - distances[c * n + d]
-            )
+            a = tour[i - 1] * n
+            b = tour[i] * n
+            c = tour[j]
+            d = tour[(j + 1) % n]
+            left_change = distances[a + c] - distances[a + tour[i]]
+            right_change = distances[b + d] - distances[c * n + d]
+            delta = left_change + right_change
             if delta >= 0:
                 temperature = exp(log_t0 + log_ratio * (step / budget))
                 state = random_step(state)
-                if (state >> 11) * (2.0 ** -53) >= exp(-delta / temperature):
+                uniform = (state >> 11) * (2.0 ** -53)
+                if uniform >= exp(-delta / temperature):
                     continue
             tour[i : j + 1] = tour[j : i - 1 : -1]
             energy += delta
             if energy < best_energy:
                 best[:] = tour
                 best_energy = energy
-        self.state, self.completed = state, limit
-        self.energy, self.best_energy = self.length(tour), self.length(best)
+        self.state = state
+        self.completed = limit
+        self.energy = self.length(tour)
+        self.best_energy = self.length(best)
         if self.energy < self.best_energy:
             best[:] = tour
             self.best_energy = self.energy
 
     def adopt(self, length, route):
-        if length < self.best_energy:
-            self.tour[:] = self.best[:] = route
-            self.energy = self.best_energy = length
+        if length >= self.best_energy:
+            return
+        self.tour[:] = route
+        self.best[:] = route
+        self.energy = length
+        self.best_energy = length
 
 
-def run(mpi, options):
-    rank, workers = mpi.rank, mpi.size
-    distances = read_matrix(options.input) if rank == 0 else None
-    size = array("i", [math.isqrt(distances.size) if rank == 0 else 0])
+def broadcast_graph(mpi, path):
+    size = array("i", [0])
+    if mpi.rank == 0:
+        distances = read_matrix(path)
+        size[0] = math.isqrt(distances.size)
     mpi.broadcast_ints(size)
     n = size[0]
-    if rank != 0:
+    if mpi.rank != 0:
         distances = np.empty(n * n, dtype=np.float64)
     for offset in range(0, distances.size, INT_MAX):
         mpi.broadcast_doubles(distances[offset : offset + INT_MAX])
+    return n, memoryview(distances)
+
+
+def run(mpi, options):
+    rank = mpi.rank
+    workers = mpi.size
+    n, distances = broadcast_graph(mpi, options.input)
     best_route = array("i", [0]) * n
-    per_rank, remainder = divmod(options.iters, workers)
-    largest = per_rank + bool(remainder)
+    chain_count = options.chains or workers
+    per_worker, extra_chains = divmod(chain_count, workers)
+    first = rank * per_worker + min(rank, extra_chains)
+    count = per_worker
+    if rank < extra_chains:
+        count += 1
+    budget, extra_steps = divmod(options.iters, chain_count)
+    largest = budget
+    if extra_steps:
+        largest += 1
     rounds = (largest - 1) // options.sync + 1
     log_t0 = math.log(options.t0)
     log_ratio = math.log(options.tend) - log_t0
 
     mpi.barrier()
     start = mpi.wtime()
-    chain = Chain(n, memoryview(distances), (options.seed + rank) & UINT64_MAX, per_rank + (rank < remainder))
+    chains = []
+    for index in range(first, first + count):
+        seed = (options.seed + index) & UINT64_MAX
+        chain_budget = budget
+        if index < extra_steps:
+            chain_budget += 1
+        chains.append(Chain(n, distances, seed, chain_budget))
     for _ in range(rounds):
-        chain.anneal(options.sync, log_t0, log_ratio)
-        length, owner = mpi.minloc(chain.best_energy)
+        winner = None
+        best_length = math.inf
+        for chain in chains:
+            chain.anneal(options.sync, log_t0, log_ratio)
+            if chain.best_energy < best_length:
+                winner = chain
+                best_length = chain.best_energy
+        length, owner = mpi.minloc(best_length)
         if rank == owner:
-            best_route[:] = array("i", chain.best)
+            best_route[:] = array("i", winner.best)
         mpi.broadcast_ints(best_route, owner)
-        chain.adopt(length, best_route)
+        for chain in chains:
+            chain.adopt(length, best_route)
     elapsed = mpi.max_time(mpi.wtime() - start)
     if rank == 0:
         print(f"IMPL=py_mpi PROCS={workers} N={n} ITERS={options.iters} BEST_DIST={length:.6f} TIME_SEC={elapsed:.6f}")

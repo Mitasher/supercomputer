@@ -1,4 +1,3 @@
-# Source this file on a SPbPU Cascade compute node.
 if ! type module >/dev/null 2>&1; then
     source /etc/profile
 fi

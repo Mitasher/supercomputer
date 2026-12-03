@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Under sbatch the script itself is copied to a spool directory.
 if [[ -n ${TSP_PROJECT_DIR:-} ]]; then
     cd -- "$TSP_PROJECT_DIR"
 elif [[ -n ${SLURM_JOB_ID:-} && ${BASH_SOURCE[0]##*/} == slurm_script ]]; then
@@ -68,26 +67,32 @@ if [[ -n ${TSP_ENV_FILE:-} ]]; then
 fi
 
 if (( quick )); then
-    default_threads='1 2'; default_ranks='1 2'; default_repeats=1
+    default_threads='1 2'; default_ranks='1 2'
     default_iters=100000; default_output=results/quick/benchmarks.csv
 else
     default_threads=$(seq -s ' ' 1 48)
     default_ranks=$(seq -s ' ' 1 112)
-    default_repeats=3; default_iters=10000000; default_output=results/benchmarks.csv
+    default_iters=10000000; default_output=results/benchmarks.csv
+fi
+input=${TSP_INPUT:-tests/data/bench_2000.tsp}
+default_sync=5000 default_t0=100 default_tend=0.1
+if [[ $mode == local && $input == tests/data/bench_2000.tsp ]] && (( ! quick )); then
+    default_iters=80000000 default_sync=1500 default_t0=40 default_tend=1
 fi
 implementations=(pthreads openmp c_mpi py_mpi)
 if [[ $selection != all ]]; then
     implementations=("$selection")
     default_output="${default_output%/*}/$selection.csv"
 fi
-repeats=${TSP_REPEATS:-$default_repeats}
 iters=${TSP_ITERS:-$default_iters}
-sync=${TSP_SYNC:-5000}
+sync=${TSP_SYNC:-$default_sync}
+t0=${TSP_T0:-$default_t0}
+tend=${TSP_TEND:-$default_tend}
+seed=${TSP_SEED:-42}
 output=${TSP_OUTPUT:-$default_output}
 python=${PYTHON:-python3}
-input=${TSP_INPUT:-tests/data/bench_2000.tsp}
-common=(--input "$input" --t0 "${TSP_T0:-100}" --tend "${TSP_TEND:-0.1}" --seed "${TSP_SEED:-42}")
-for value in "$repeats" "$iters" "$sync"; do
+common=(--input "$input" --t0 "$t0" --tend "$tend" --seed "$seed")
+for value in "$iters" "$sync"; do
     [[ $value =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive integer: $value" >&2; exit 2; }
 done
 if (( variants )); then
@@ -221,6 +226,23 @@ if [[ $selection != pthreads && $selection != openmp ]]; then
     ranks=$(choose_counts MPI "$mpi_limit" "${TSP_MPI_COUNTS:-}" "$default_ranks")
     read -r -a mpi_counts <<< "$ranks"
 fi
+if (( quick )); then
+    default_chains=1
+elif [[ $mode == slurm ]] || (( mpi_limit > 112 )); then
+    default_chains=112
+else
+    default_chains=$mpi_limit
+fi
+read -r -a selected_counts <<< "${threads//-/} ${ranks//-/}"
+for count in "${selected_counts[@]}"; do
+    if (( count > default_chains )); then default_chains=$count; fi
+done
+chains=${TSP_CHAINS:-$default_chains}
+if [[ ! $chains =~ ^[1-9][0-9]*$ ]]; then
+    echo "Expected a positive chain count: $chains" >&2
+    exit 2
+fi
+common+=(--chains "$chains")
 printf 'Available: threads=%s MPI=%s\nSelected threads: %s\nSelected MPI: %s\n' \
     "$thread_limit" "$mpi_limit" "$threads" "$ranks"
 
@@ -248,63 +270,95 @@ if [[ -n ${TSP_SLURM_MPI:-} ]]; then mpi_srun+=("--mpi=$TSP_SLURM_MPI"); fi
 slurm_mpi_launcher=${TSP_SLURM_MPI_LAUNCHER:-srun}
 result_pattern='^IMPL=([a-z_]+) PROCS=([0-9]+) N=([0-9]+) ITERS=([0-9]+) BEST_DIST=([0-9]+\.[0-9]{6}) TIME_SEC=([0-9]+\.[0-9]{6})$'
 
+run_mpi_on_slurm() {
+    local workers=$1 capacity=0 index node_list host_slots
+    local -a nodes=() hosts=()
+    shift
+
+    for index in "${!slurm_nodes[@]}"; do
+        nodes+=("${slurm_nodes[index]}")
+        hosts+=("${slurm_nodes[index]}:${slurm_slots[index]}")
+        capacity=$(( capacity + slurm_slots[index] ))
+        if (( capacity >= workers )); then break; fi
+    done
+
+    if [[ $slurm_mpi_launcher == mpirun ]]; then
+        host_slots=$(IFS=,; echo "${hosts[*]}")
+        mpirun --host "$host_slots" --map-by slot --use-hwthread-cpus --bind-to hwthread -n "$workers" "$@"
+        return
+    fi
+
+    node_list=$(IFS=,; echo "${nodes[*]}")
+    "${mpi_srun[@]}" --nodes="${#nodes[@]}" --nodelist="$node_list" --ntasks="$workers" --cpus-per-task=1 "$@"
+}
+
+run_solver() {
+    local impl=$1 workers=$2
+    shift 2
+    case $impl in
+        pthreads|openmp)
+            if [[ $mode == slurm ]]; then
+                "${srun_command[@]}" --mpi=none --nodes=1 --nodelist="$thread_node" \
+                    --ntasks=1 --cpus-per-task="$workers" "bin/sa_$impl" --threads "$workers" "$@"
+            else
+                "bin/sa_$impl" --threads "$workers" "$@"
+            fi
+            return ;;
+        c_mpi) set -- bin/sa_mpi "$@" ;;
+        py_mpi) set -- "$python" src/sa_mpi.py "$@" ;;
+    esac
+
+    if [[ $mode == slurm ]]; then
+        run_mpi_on_slurm "$workers" "$@"
+    else
+        "${mpi_launcher[@]}" -n "$workers" "$@"
+    fi
+}
+
+record_result() {
+    local impl=$1 workers=$2 row
+    row=$(run_solver "$impl" "$workers" "${common[@]}" --iters "$iters" --sync "$sync")
+    if [[ ! $row =~ $result_pattern || ${BASH_REMATCH[1]} != "$impl" ||
+          ${BASH_REMATCH[2]} != "$workers" || ${BASH_REMATCH[3]} != "$cities" ||
+          ${BASH_REMATCH[4]} != "$iters" ]]; then
+        echo "Unexpected solver output: $row" >&2
+        return 1
+    fi
+    printf '%s,%s,%s,%s,1,%s,%s,%s,%s,%s,%s,%s\n' "$impl" "$workers" "$cities" "$iters" \
+        "${BASH_REMATCH[5]}" "${BASH_REMATCH[6]}" "$sync" "$t0" "$tend" "$seed" "$chains" >> "$partial"
+    printf '%s repeat=1\n' "$row"
+}
+
 run_workload() (
     output=$1 iters=$2 sync=$3
     mkdir -p -- "$(dirname -- "$output")"
     partial=$(mktemp -- "${output}.XXXXXX")
     trap 'if [[ -f $partial ]]; then echo "Partial benchmark results: $partial" >&2; fi' EXIT
-    printf 'impl,procs,n,iters,repeat,best_dist,time_sec,sync,t0,tend,seed\n' > "$partial"
-    printf 'Workload: input=%s iters=%s sync=%s t0=%s tend=%s seed=%s output=%s\n' \
-        "$input" "$iters" "$sync" "${TSP_T0:-100}" "${TSP_TEND:-0.1}" "${TSP_SEED:-42}" "$output"
+    printf 'impl,procs,n,iters,repeat,best_dist,time_sec,sync,t0,tend,seed,chains\n' > "$partial"
+    printf 'Workload: input=%s iters=%s sync=%s t0=%s tend=%s seed=%s chains=%s output=%s\n' \
+        "$input" "$iters" "$sync" "$t0" "$tend" "$seed" "$chains" "$output"
 
     for impl in "${implementations[@]}"; do
         case $impl in
-            pthreads|openmp) solver=("bin/sa_$impl"); counts=("${thread_counts[@]}") ;;
-            c_mpi) solver=(bin/sa_mpi); counts=("${mpi_counts[@]}") ;;
-            py_mpi) solver=("$python" src/sa_mpi.py); counts=("${mpi_counts[@]}") ;;
+            pthreads|openmp) counts=("${thread_counts[@]}") ;;
+            c_mpi|py_mpi) counts=("${mpi_counts[@]}") ;;
         esac
-        for p in "${counts[@]}"; do
-            launcher=("${solver[@]}")
-            if [[ $impl == pthreads || $impl == openmp ]]; then
-                if [[ $mode == slurm ]]; then
-                    launcher=("${srun_command[@]}" --mpi=none --nodes=1 --nodelist="$thread_node"
-                              --ntasks=1 --cpus-per-task="$p" "${solver[@]}")
-                fi
-                launcher+=(--threads "$p")
-            elif [[ $mode == slurm ]]; then
-                mpi_nodes=() mpi_hosts=() capacity=0
-                for i in "${!slurm_nodes[@]}"; do
-                    mpi_nodes+=("${slurm_nodes[i]}")
-                    mpi_hosts+=("${slurm_nodes[i]}:${slurm_slots[i]}")
-                    capacity=$(( capacity + slurm_slots[i] ))
-                    if (( capacity >= p )); then break; fi
-                done
-                node_list=$(IFS=,; echo "${mpi_nodes[*]}")
-                if [[ $slurm_mpi_launcher == mpirun ]]; then
-                    host_slots=$(IFS=,; echo "${mpi_hosts[*]}")
-                    launcher=(mpirun --host "$host_slots" --map-by slot --use-hwthread-cpus --bind-to hwthread -n "$p" "${solver[@]}")
-                else
-                    launcher=("${mpi_srun[@]}" --nodes="${#mpi_nodes[@]}" --nodelist="$node_list" --ntasks="$p"
-                              --cpus-per-task=1 "${solver[@]}")
-                fi
-            else
-                launcher=("${mpi_launcher[@]}" -n "$p" "${solver[@]}")
-            fi
-            for (( repeat=1; repeat<=repeats; ++repeat )); do
-                row=$("${launcher[@]}" "${common[@]}" --iters "$iters" --sync "$sync")
-                if [[ ! $row =~ $result_pattern || ${BASH_REMATCH[1]} != "$impl" ||
-                      ${BASH_REMATCH[2]} != "$p" || ${BASH_REMATCH[3]} != "$cities" ||
-                      ${BASH_REMATCH[4]} != "$iters" ]]; then
-                    echo "Unexpected solver output: $row" >&2
-                    exit 1
-                fi
-                printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$impl" "$p" "$cities" "$iters" "$repeat" \
-                    "${BASH_REMATCH[5]}" "${BASH_REMATCH[6]}" "$sync" "${TSP_T0:-100}" \
-                    "${TSP_TEND:-0.1}" "${TSP_SEED:-42}" >> "$partial"
-                printf '%s repeat=%d\n' "$row" "$repeat"
-            done
+        for workers in "${counts[@]}"; do
+            record_result "$impl" "$workers"
         done
     done
+    awk -F, '
+        NR == 2 { min = max = $6 + 0; worst = $1 " P=" $2 }
+        NR > 1 && $6 < min { min = $6 + 0 }
+        NR > 1 && $6 > max { max = $6 + 0; worst = $1 " P=" $2 }
+        END {
+            if (max - min > min * 0.01) {
+                printf "Route quality outside 1%%: %s distance=%.6f, best=%.6f\n", worst, max, min > "/dev/stderr"
+                exit 1
+            }
+            printf "Route quality: best=%.6f, max=%.6f, max deviation=%.4f%%\n", min, max, min ? 100 * (max - min) / min : 0
+        }
+    ' "$partial"
     mv -f -- "$partial" "$output"
     printf 'Saved %s\n' "$output"
 )

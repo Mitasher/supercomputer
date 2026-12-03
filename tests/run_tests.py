@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 import sys
+from itertools import product
 from pathlib import Path
 
 from generate_tests import DATA
@@ -22,12 +23,15 @@ CASES = {
     "grid_100.tsp": (100, 3_000_003, 18.0, 0.05),
 }
 IMPLEMENTATIONS = ("pthreads", "openmp", "c_mpi", "py_mpi")
+WORKER_COUNTS = (1, 2, 4)
 
 
-def solve(implementation, workers, graph, case, options):
+def solve(implementation, workers, graph, case, options, chains=None):
     n, iters, t0, tend = case
     common = ["--input", str(graph), "--iters", str(iters), "--t0", str(t0),
               "--tend", str(tend), "--sync", "5000", "--seed", "42"]
+    if chains is not None:
+        common.extend(("--chains", str(chains)))
     if implementation in ("pthreads", "openmp"):
         command = [str(options.bin_dir / f"sa_{implementation}"), "--threads", str(workers)]
         if options.slurm:
@@ -47,7 +51,7 @@ def solve(implementation, workers, graph, case, options):
     return distance
 
 
-def main():
+def read_options():
     parser = argparse.ArgumentParser()
     launch = parser.add_mutually_exclusive_group()
     launch.add_argument("--launcher")
@@ -67,7 +71,8 @@ def main():
             args.mpi_command = ["mpirun", "--use-hwthread-cpus", "--bind-to", "hwthread"]
         else:
             args.mpi_command = [*args.srun, "--cpus-per-task=1"]
-            if plugin := os.environ.get("TSP_SLURM_MPI"):
+            plugin = os.environ.get("TSP_SLURM_MPI")
+            if plugin:
                 args.mpi_command.append(f"--mpi={plugin}")
     else:
         args.mpi_command = shlex.split(args.launcher or os.environ.get("TSP_MPI_LAUNCHER", "mpirun"))
@@ -75,27 +80,64 @@ def main():
             parser.error("MPI launcher must be nonempty")
     args.bin_dir = args.bin_dir.resolve()
     args.data_dir = args.data_dir.resolve()
+    return args
+
+
+def check_optimum(implementation, workers, graph, case, optimum, args):
+    distance = solve(implementation, workers, graph, case, args)
+    error = abs(distance - optimum) / optimum
+    if error > 0.01:
+        raise ValueError(f"distance {distance:.6f}, relative error {error:.4%}")
+    if workers == 1:
+        repeat = solve(implementation, workers, graph, case, args)
+        if abs(distance - repeat) >= 1e-9:
+            raise ValueError(f"same seed produced {distance:.9f} and {repeat:.9f}")
+    return distance, error
+
+
+def test_known_optima(args):
     optima = json.loads((args.data_dir / "optima.json").read_text(encoding="ascii"))
     checks = failures = 0
     for name, case in CASES.items():
-        for implementation in IMPLEMENTATIONS:
-            for workers in (1, 2, 4):
-                label = f"{name} {implementation} P={workers}"
-                checks += 1
-                try:
-                    graph = args.data_dir / name
-                    distance = solve(implementation, workers, graph, case, args)
-                    error = abs(distance - optima[name]) / optima[name]
-                    if error > 0.02:
-                        raise ValueError(f"distance {distance:.6f}, relative error {error:.4%}")
-                    if workers == 1:
-                        repeat = solve(implementation, workers, graph, case, args)
-                        if abs(distance - repeat) >= 1e-9:
-                            raise ValueError(f"same seed produced {distance:.9f} and {repeat:.9f}")
-                    print(f"PASS {label} distance={distance:.6f} error={error:.4%}", flush=True)
-                except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-                    failures += 1
-                    print(f"FAIL {label} {error}", flush=True)
+        graph = args.data_dir / name
+        for implementation, workers in product(IMPLEMENTATIONS, WORKER_COUNTS):
+            label = f"{name} {implementation} P={workers}"
+            checks += 1
+            try:
+                distance, relative_error = check_optimum(implementation, workers, graph, case, optima[name], args)
+                print(f"PASS {label} distance={distance:.6f} error={relative_error:.4%}", flush=True)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                failures += 1
+                print(f"FAIL {label} {error}", flush=True)
+    return checks, failures
+
+
+def test_fixed_chains(args):
+    graph = args.data_dir / "grid_100.tsp"
+    case = (100, 50_003, 18.0, 0.05)
+    failures = 0
+    for implementation in IMPLEMENTATIONS:
+        label = f"{graph.name} {implementation} chains=3 P=1,2,4"
+        try:
+            distances = []
+            for workers in WORKER_COUNTS:
+                distances.append(solve(implementation, workers, graph, case, args, chains=3))
+            best = min(distances)
+            if max(distances) - best > 0.01 * best:
+                raise ValueError(f"distances differ by more than 1%: {distances}")
+            print(f"PASS {label} distances={distances}", flush=True)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            failures += 1
+            print(f"FAIL {label} {error}", flush=True)
+    return len(IMPLEMENTATIONS), failures
+
+
+def main():
+    args = read_options()
+    optimum_checks, optimum_failures = test_known_optima(args)
+    chain_checks, chain_failures = test_fixed_chains(args)
+    checks = optimum_checks + chain_checks
+    failures = optimum_failures + chain_failures
     print(f"{checks - failures}/{checks} PASS", flush=True)
     return int(bool(failures))
 

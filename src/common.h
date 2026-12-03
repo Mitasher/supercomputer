@@ -15,7 +15,7 @@ typedef struct {
     const char *input;
     uint64_t iters, sync, seed;
     double t0, tend;
-    int threads;
+    int threads, chains;
 } Options;
 
 typedef struct { int n; double *dist; } Graph;
@@ -25,6 +25,11 @@ typedef struct {
     uint64_t rng, completed, budget;
     double energy, best_energy;
 } Chain;
+
+typedef struct {
+    Chain *items;
+    int first, count;
+} WorkerChains;
 
 static void (*parallel_abort)(void);
 
@@ -67,31 +72,54 @@ static inline double parse_temp(const char *value) {
     return temperature;
 }
 
+static inline int parse_count(const char *value) {
+    uint64_t count = parse_uint(value);
+    if (count == 0 || count > INT_MAX) fail("Invalid thread or chain count");
+    return (int)count;
+}
+
 static inline Options parse_options(int argc, char **argv, int mpi) {
-    enum { INPUT = 1, ITERS = 2, T0 = 4, TEND = 8, SYNC = 16, SEED = 32, THREADS = 64 };
+    enum { INPUT = 1, ITERS = 2, T0 = 4, TEND = 8, SYNC = 16, SEED = 32, THREADS = 64, CHAINS = 128 };
+    const int required = INPUT | ITERS | T0 | TEND | SYNC | SEED;
     Options options = {.threads = 1};
     int seen = 0;
     for (int i = 1; i < argc; i += 2) {
         if (i + 1 == argc) fail("Missing option value");
-        const char *key = argv[i], *value = argv[i + 1];
+        const char *key = argv[i];
+        const char *value = argv[i + 1];
         int flag;
-        if (!strcmp(key, "--input")) { flag = INPUT; options.input = value; }
-        else if (!strcmp(key, "--iters")) { flag = ITERS; options.iters = parse_uint(value); }
-        else if (!strcmp(key, "--t0")) { flag = T0; options.t0 = parse_temp(value); }
-        else if (!strcmp(key, "--tend")) { flag = TEND; options.tend = parse_temp(value); }
-        else if (!strcmp(key, "--sync")) { flag = SYNC; options.sync = parse_uint(value); }
-        else if (!strcmp(key, "--seed")) { flag = SEED; options.seed = parse_seed(value); }
-        else if (!strcmp(key, "--threads") && !mpi) {
+        if (strcmp(key, "--input") == 0) {
+            flag = INPUT;
+            options.input = value;
+        } else if (strcmp(key, "--iters") == 0) {
+            flag = ITERS;
+            options.iters = parse_uint(value);
+        } else if (strcmp(key, "--t0") == 0) {
+            flag = T0;
+            options.t0 = parse_temp(value);
+        } else if (strcmp(key, "--tend") == 0) {
+            flag = TEND;
+            options.tend = parse_temp(value);
+        } else if (strcmp(key, "--sync") == 0) {
+            flag = SYNC;
+            options.sync = parse_uint(value);
+        } else if (strcmp(key, "--seed") == 0) {
+            flag = SEED;
+            options.seed = parse_seed(value);
+        } else if (strcmp(key, "--chains") == 0) {
+            flag = CHAINS;
+            options.chains = parse_count(value);
+        } else if (strcmp(key, "--threads") == 0 && !mpi) {
             flag = THREADS;
-            uint64_t threads = parse_uint(value);
-            if (!threads || threads > INT_MAX) fail("Invalid thread count");
-            options.threads = (int)threads;
-        } else fail("Unknown option (MPI worker count is set by the launcher)");
+            options.threads = parse_count(value);
+        } else {
+            fail("Unknown option (MPI worker count is set by the launcher)");
+        }
         if (seen & flag) fail("Duplicate option");
         seen |= flag;
     }
-    if ((seen & 63) != 63 || !options.iters || !options.sync || options.tend > options.t0)
-        fail("Usage: --input FILE --iters N --t0 T --tend T --sync N --seed N [--threads N for C threads]");
+    if ((seen & required) != required || !options.iters || !options.sync || options.tend > options.t0)
+        fail("Usage: --input FILE --iters N --t0 T --tend T --sync N --seed N [--chains N] [--threads N for C threads]");
     return options;
 }
 
@@ -162,7 +190,10 @@ static inline double tour_length(const Graph *graph, const int *tour) {
 }
 
 static inline double delta_2opt(const Graph *graph, const int *tour, int i, int j) {
-    int a = tour[i - 1], b = tour[i], c = tour[j], d = tour[(j + 1) % graph->n];
+    int a = tour[i - 1];
+    int b = tour[i];
+    int c = tour[j];
+    int d = tour[(j + 1) % graph->n];
     return (edge(graph, a, c) - edge(graph, a, b)) + (edge(graph, b, d) - edge(graph, c, d));
 }
 
@@ -171,19 +202,23 @@ static inline uint64_t next_random(uint64_t *state) {
     x ^= x << 13;
     x ^= x >> 7;
     x ^= x << 17;
-    return *state = x;
+    *state = x;
+    return x;
 }
 
 static inline uint64_t seed_state(uint64_t seed) {
     return seed ? seed : UINT64_C(0x9e3779b97f4a7c15);
 }
 
-static inline uint64_t budget_for(const Options *options, int workers, int rank) {
-    return options->iters / workers + ((uint64_t)rank < options->iters % workers);
+static inline uint64_t budget_for(const Options *options, int index) {
+    uint64_t budget = options->iters / options->chains;
+    uint64_t remainder = options->iters % options->chains;
+    if ((uint64_t)index < remainder) ++budget;
+    return budget;
 }
 
-static inline uint64_t round_count(const Options *options, int workers) {
-    uint64_t largest = budget_for(options, workers, 0);
+static inline uint64_t round_count(const Options *options) {
+    uint64_t largest = budget_for(options, 0);
     return (largest - 1) / options->sync + 1;
 }
 
@@ -191,34 +226,47 @@ static inline void copy_tour(int *target, const int *source, int n) {
     memcpy(target, source, (size_t)n * sizeof(*target));
 }
 
+static inline void swap_ints(int *first, int *second) {
+    int temporary = *first;
+    *first = *second;
+    *second = temporary;
+}
+
+static inline void save_improved_tour(Chain *chain, int n) {
+    if (chain->energy < chain->best_energy) {
+        copy_tour(chain->best, chain->tour, n);
+        chain->best_energy = chain->energy;
+    }
+}
+
 static inline Chain new_chain(const Graph *graph) {
     return (Chain){.tour = allocate(graph->n, sizeof(int)), .best = allocate(graph->n, sizeof(int))};
 }
 
-static inline void init_chain(Chain *chain, const Graph *graph, const Options *options, int workers, int rank) {
-    chain->rng = seed_state(options->seed + (uint64_t)rank);
-    chain->budget = budget_for(options, workers, rank);
+static inline void init_chain(Chain *chain, const Graph *graph, const Options *options, int index) {
+    chain->rng = seed_state(options->seed + (uint64_t)index);
+    chain->budget = budget_for(options, index);
     for (int i = 0; i < graph->n; ++i) chain->tour[i] = i;
     for (int i = graph->n - 1; i > 1; --i) {
         int j = 1 + (int)(next_random(&chain->rng) % i);
-        int temporary = chain->tour[i];
-        chain->tour[i] = chain->tour[j];
-        chain->tour[j] = temporary;
+        swap_ints(&chain->tour[i], &chain->tour[j]);
     }
     copy_tour(chain->best, chain->tour, graph->n);
-    chain->energy = chain->best_energy = tour_length(graph, chain->tour);
+    chain->energy = tour_length(graph, chain->tour);
+    chain->best_energy = chain->energy;
 }
 
 static inline void anneal_round(Chain *chain, const Graph *graph, const Options *options) {
     uint64_t remaining = chain->budget - chain->completed;
     uint64_t limit = chain->completed + (remaining < options->sync ? remaining : options->sync);
-    double log_t0 = log(options->t0), log_ratio = log(options->tend) - log_t0;
+    double log_t0 = log(options->t0);
+    double log_ratio = log(options->tend) - log_t0;
     int n = graph->n;
     for (; chain->completed < limit; ++chain->completed) {
         int i = 1 + (int)(next_random(&chain->rng) % (n - 1));
         int j = 1 + (int)(next_random(&chain->rng) % (n - 2));
         if (j >= i) ++j;
-        if (i > j) { int temporary = i; i = j; j = temporary; }
+        if (i > j) swap_ints(&i, &j);
         double delta = delta_2opt(graph, chain->tour, i, j);
         if (delta >= 0) {
             double fraction = (double)chain->completed / (double)chain->budget;
@@ -226,35 +274,67 @@ static inline void anneal_round(Chain *chain, const Graph *graph, const Options 
             double uniform = (double)(next_random(&chain->rng) >> 11) * 0x1p-53;
             if (uniform >= exp(-delta / temperature)) continue;
         }
-        for (int left = i, right = j; left < right; ++left, --right) {
-            int temporary = chain->tour[left];
-            chain->tour[left] = chain->tour[right];
-            chain->tour[right] = temporary;
-        }
+        for (int left = i, right = j; left < right; ++left, --right)
+            swap_ints(&chain->tour[left], &chain->tour[right]);
         chain->energy += delta;
-        if (chain->energy < chain->best_energy) {
-            copy_tour(chain->best, chain->tour, n);
-            chain->best_energy = chain->energy;
-        }
+        save_improved_tour(chain, n);
     }
     chain->energy = tour_length(graph, chain->tour);
     chain->best_energy = tour_length(graph, chain->best);
-    if (chain->energy < chain->best_energy) {
-        copy_tour(chain->best, chain->tour, n);
-        chain->best_energy = chain->energy;
-    }
+    save_improved_tour(chain, n);
 }
 
 static inline void adopt_best(Chain *chain, double length, const int *tour, int n) {
     if (length >= chain->best_energy) return;
     copy_tour(chain->tour, tour, n);
     copy_tour(chain->best, tour, n);
-    chain->energy = chain->best_energy = length;
+    chain->energy = length;
+    chain->best_energy = length;
 }
 
 static inline void free_chain(Chain *chain) {
     free(chain->tour);
     free(chain->best);
+}
+
+static inline WorkerChains new_worker_chains(const Graph *graph, int chains, int workers, int rank) {
+    int remainder = chains % workers;
+    int per_worker = chains / workers;
+    WorkerChains local = {.first = rank * per_worker, .count = per_worker};
+    if (rank < remainder) {
+        local.first += rank;
+        ++local.count;
+    } else {
+        local.first += remainder;
+    }
+    if (local.count == 0) return local;
+    local.items = allocate(local.count, sizeof(*local.items));
+    for (int i = 0; i < local.count; ++i) local.items[i] = new_chain(graph);
+    return local;
+}
+
+static inline void init_worker_chains(WorkerChains local, const Graph *graph, const Options *options) {
+    for (int i = 0; i < local.count; ++i)
+        init_chain(&local.items[i], graph, options, local.first + i);
+}
+
+static inline Chain *anneal_worker_chains(WorkerChains local, const Graph *graph, const Options *options) {
+    Chain *winner = NULL;
+    for (int i = 0; i < local.count; ++i) {
+        Chain *chain = &local.items[i];
+        anneal_round(chain, graph, options);
+        if (!winner || chain->best_energy < winner->best_energy) winner = chain;
+    }
+    return winner;
+}
+
+static inline void adopt_worker_best(WorkerChains local, double length, const int *tour, int n) {
+    for (int i = 0; i < local.count; ++i) adopt_best(&local.items[i], length, tour, n);
+}
+
+static inline void free_worker_chains(WorkerChains local) {
+    for (int i = 0; i < local.count; ++i) free_chain(&local.items[i]);
+    free(local.items);
 }
 
 static inline double wall_time(void) {
