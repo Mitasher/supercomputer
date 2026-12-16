@@ -23,6 +23,7 @@ class Measurement:
 
 
 def read_measurements(path):
+    """Проверяет CSV одного набора настроек и вычисляет медианы повторных замеров."""
     runs = defaultdict(lambda: defaultdict(list))
     workloads = set()
     with path.open(newline="", encoding="ascii") as source:
@@ -50,6 +51,7 @@ def read_measurements(path):
 
 
 def set_worker_axis(axis, workers):
+    """Настраивает логарифмическую ось числа потоков или процессов."""
     axis.set_xscale("log", base=2)
     ticks = workers
     if len(workers) > 16:
@@ -61,6 +63,7 @@ def set_worker_axis(axis, workers):
 
 
 def plot(measurements, output):
+    """Сохраняет графики времени, ускорения, эффективности и длины маршрута."""
     output.mkdir(parents=True, exist_ok=True)
     metrics = {
         "time": ("Время выполнения, с", lambda run, base, p: run.time),
@@ -88,6 +91,7 @@ def plot(measurements, output):
 
 
 def plot_variants(paths, output):
+    """Строит графики времени и длины для сравнения нескольких наборов настроек."""
     variants = {}
     city_counts = set()
     for path in paths:

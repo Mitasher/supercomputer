@@ -9,6 +9,7 @@ DATA = Path(__file__).resolve().parent / "data"
 
 
 def write_graph(path, points):
+    """Записывает число городов и строки с номерами и координатами городов."""
     with path.open("w", encoding="ascii", newline="\n") as target:
         target.write(f"{len(points)}\n")
         for city, (x, y) in enumerate(points, 1):
@@ -16,6 +17,7 @@ def write_graph(path, points):
 
 
 def generate(directory):
+    """Создаёт входные графы для проверок и замеров, а также файл известных оптимумов."""
     directory.mkdir(parents=True, exist_ok=True)
     optima = {}
     for n in (50, 500):

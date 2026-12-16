@@ -1,6 +1,7 @@
 #include <omp.h>
 #include "common.h"
 
+/** Выбирает цепочку с кратчайшим маршрутом среди результатов потоков. */
 static Chain *best_chain(Chain **winners, int count) {
     Chain *winner = winners[0];
     for (int rank = 1; rank < count; ++rank) {

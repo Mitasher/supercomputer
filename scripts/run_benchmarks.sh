@@ -106,6 +106,7 @@ if (( variants )); then
     fi
 fi
 
+# Разворачивает сокращённую запись числа задач или CPU в список по узлам.
 expand_slurm_counts() {
     local value=$1 name=$2 group count copies i
     local -a groups
@@ -125,6 +126,7 @@ expand_slurm_counts() {
     done
 }
 
+# Определяет узел для потоков и число доступных MPI-процессов по узлам.
 read_slurm_allocation() {
     local cpus slots i host_records cpu_records task_records sorted node
     local allocation=${SLURM_JOB_CPUS_PER_NODE:-} tasks=${SLURM_TASKS_PER_NODE:-}
@@ -171,6 +173,7 @@ read_slurm_allocation() {
         "$SLURM_JOB_NODELIST" "$allocation" "${tasks:-unknown}" "${cap:-none}"
 }
 
+# Оставляет значения числа потоков или процессов, которые укладываются в выделенные ресурсы.
 choose_counts() {
     local label=$1 limit=$2 custom=$3 defaults=$4 count largest=0
     local -a requested selected=()
@@ -270,6 +273,7 @@ if [[ -n ${TSP_SLURM_MPI:-} ]]; then mpi_srun+=("--mpi=$TSP_SLURM_MPI"); fi
 slurm_mpi_launcher=${TSP_SLURM_MPI_LAUNCHER:-srun}
 result_pattern='^IMPL=([a-z_]+) PROCS=([0-9]+) N=([0-9]+) ITERS=([0-9]+) BEST_DIST=([0-9]+\.[0-9]{6}) TIME_SEC=([0-9]+\.[0-9]{6})$'
 
+# Подбирает достаточно узлов из выделенных Slurm и запускает MPI.
 run_mpi_on_slurm() {
     local workers=$1 capacity=0 index node_list host_slots
     local -a nodes=() hosts=()
@@ -292,6 +296,7 @@ run_mpi_on_slurm() {
     "${mpi_srun[@]}" --nodes="${#nodes[@]}" --nodelist="$node_list" --ntasks="$workers" --cpus-per-task=1 "$@"
 }
 
+# Запускает выбранную реализацию локально или через Slurm.
 run_solver() {
     local impl=$1 workers=$2
     shift 2
@@ -315,6 +320,7 @@ run_solver() {
     fi
 }
 
+# Проверяет вывод программы и добавляет замер во временный CSV.
 record_result() {
     local impl=$1 workers=$2 row
     row=$(run_solver "$impl" "$workers" "${common[@]}" --iters "$iters" --sync "$sync")
@@ -329,6 +335,7 @@ record_result() {
     printf '%s repeat=1\n' "$row"
 }
 
+# Выполняет серию замеров, проверяет разброс длин маршрута и сохраняет итоговый CSV.
 run_workload() (
     output=$1 iters=$2 sync=$3
     mkdir -p -- "$(dirname -- "$output")"

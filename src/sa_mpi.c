@@ -1,10 +1,12 @@
 #include <mpi.h>
 #include "common.h"
 
+/** Аварийно завершает все процессы MPI при ошибке. */
 static void abort_mpi(void) {
     MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
 }
 
+/** Читает граф на процессе с рангом 0 и рассылает матрицу частями в пределах MPI-счётчика типа int. */
 static Graph broadcast_graph(const char *input, int rank) {
     Graph graph = {0};
     if (rank == 0) graph = read_graph(input);

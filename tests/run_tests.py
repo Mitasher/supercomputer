@@ -27,6 +27,7 @@ WORKER_COUNTS = (1, 2, 4)
 
 
 def solve(implementation, workers, graph, case, options, chains=None):
+    """Запускает выбранную реализацию, проверяет строку результата и возвращает длину."""
     n, iters, t0, tend = case
     common = ["--input", str(graph), "--iters", str(iters), "--t0", str(t0),
               "--tend", str(tend), "--sync", "5000", "--seed", "42"]
@@ -52,6 +53,7 @@ def solve(implementation, workers, graph, case, options, chains=None):
 
 
 def read_options():
+    """Читает настройки тестов и собирает команды запуска для Slurm или локального MPI."""
     parser = argparse.ArgumentParser()
     launch = parser.add_mutually_exclusive_group()
     launch.add_argument("--launcher")
@@ -84,6 +86,7 @@ def read_options():
 
 
 def check_optimum(implementation, workers, graph, case, optimum, args):
+    """Проверяет отклонение от оптимума и повторяемость при одном потоке или процессе."""
     distance = solve(implementation, workers, graph, case, args)
     error = abs(distance - optimum) / optimum
     if error > 0.01:
@@ -96,6 +99,7 @@ def check_optimum(implementation, workers, graph, case, optimum, args):
 
 
 def test_known_optima(args):
+    """Проверяет все реализации на задачах с известным оптимумом и считает ошибки."""
     optima = json.loads((args.data_dir / "optima.json").read_text(encoding="ascii"))
     checks = failures = 0
     for name, case in CASES.items():
@@ -113,6 +117,10 @@ def test_known_optima(args):
 
 
 def test_fixed_chains(args):
+    """Сравнивает длины при трёх цепочках и разном числе потоков или процессов.
+
+    Проверка допускает разброс до 1% от наименьшей полученной длины.
+    """
     graph = args.data_dir / "grid_100.tsp"
     case = (100, 50_003, 18.0, 0.05)
     failures = 0

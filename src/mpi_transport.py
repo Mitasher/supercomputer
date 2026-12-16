@@ -5,6 +5,7 @@ from pathlib import Path
 
 class MpiTransport:
     def __init__(self):
+        """Загружает C-библиотеку через ctypes, задаёт сигнатуры функций и запускает MPI."""
         default_path = Path(__file__).resolve().parents[1] / "bin" / "libtsp_mpi.so"
         path = Path(os.environ.get("TSP_MPI_LIBRARY", default_path)).resolve()
         try:
@@ -38,12 +39,15 @@ class MpiTransport:
         self.close, self.abort = lib.tsp_mpi_finalize, lib.tsp_mpi_abort
 
     def broadcast_ints(self, values, root=0):
+        """Рассылает целочисленный буфер из процесса с указанным рангом."""
         address, count = values.buffer_info()
         self.lib.tsp_mpi_broadcast_ints(address, count, root)
 
     def broadcast_doubles(self, values):
+        """Рассылает буфер NumPy с числами double из процесса с рангом 0."""
         self.lib.tsp_mpi_broadcast_doubles(values.ctypes.data, values.size, 0)
 
     def minloc(self, length):
+        """Возвращает всем процессам наименьшую длину и ранг процесса с этой длиной."""
         winner = self.lib.tsp_mpi_minloc(length, self.rank, ct.byref(self.owner))
         return winner, self.owner.value

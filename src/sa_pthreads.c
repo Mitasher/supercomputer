@@ -18,11 +18,13 @@ typedef struct {
     int rank;
 } Worker;
 
+/** Ждёт на барьере, пока до него дойдут все потоки. */
 static void wait_for_workers(pthread_barrier_t *barrier) {
     int status = pthread_barrier_wait(barrier);
     if (status && status != PTHREAD_BARRIER_SERIAL_THREAD) fail("pthread_barrier_wait failed");
 }
 
+/** Обновляет общий результат раунда под мьютексом. При равной длине выбирает поток с меньшим номером. */
 static void publish_result(Worker *worker, const Chain *winner, uint64_t round) {
     if (winner == NULL) return;
 
@@ -40,6 +42,11 @@ static void publish_result(Worker *worker, const Chain *winner, uint64_t round) 
     if (pthread_mutex_unlock(&shared->mutex)) fail("pthread_mutex_unlock failed");
 }
 
+/**
+ * Выполняет поиск для назначенных цепочек и обменивается лучшим маршрутом.
+ * Первый барьер завершает публикацию результатов всех потоков. Второй
+ * гарантирует, что все потоки прочитали результат до начала следующего раунда.
+ */
 static void *run_worker(void *arg) {
     Worker *worker = arg;
     Shared *shared = worker->shared;

@@ -14,12 +14,14 @@ INT_MAX = np.iinfo(np.intc).max
 
 
 def unsigned(text):
+    """Преобразует строку из десятичных цифр в беззнаковое 64-битное число."""
     if not re.fullmatch(r"[0-9]+", text) or int(text) > UINT64_MAX:
         raise argparse.ArgumentTypeError("expected an unsigned 64-bit integer")
     return int(text)
 
 
 def seed_value(text):
+    """Проверяет начальное значение и приводит его к 64-битному состоянию генератора."""
     if not re.fullmatch(r"[+-]?[0-9]+", text):
         raise argparse.ArgumentTypeError("expected an integer seed")
     value = int(text)
@@ -29,6 +31,7 @@ def seed_value(text):
 
 
 def read_options():
+    """Читает параметры запуска MPI и проверяет ограничения отжига."""
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--input", required=True)
     for name in ("iters", "sync"):
@@ -46,6 +49,7 @@ def read_options():
 
 
 def read_matrix(path):
+    """Читает координаты городов и возвращает плоскую симметричную матрицу расстояний."""
     with open(path, encoding="utf-8") as source:
         n = int(source.readline())
         if not 3 <= n <= INT_MAX:
@@ -72,6 +76,7 @@ def read_matrix(path):
 
 
 def next_random(state):
+    """Возвращает следующее 64-битное состояние генератора xorshift."""
     state ^= (state << 13) & UINT64_MAX
     state ^= state >> 7
     return state ^ ((state << 17) & UINT64_MAX)
@@ -79,6 +84,7 @@ def next_random(state):
 
 class Chain:
     def __init__(self, n, distances, seed, budget):
+        """Задаёт число шагов и начальный маршрут, перемешивая все города после первого."""
         self.n = n
         self.distances = distances
         self.state = seed or 0x9E3779B97F4A7C15
@@ -94,6 +100,7 @@ class Chain:
         self.best_energy = self.energy
 
     def length(self, tour):
+        """Суммирует длины рёбер маршрута, включая ребро возврата в первый город."""
         n, distances = self.n, self.distances
         length = distances[tour[-1] * n + tour[0]]
         for i in range(1, n):
@@ -101,6 +108,12 @@ class Chain:
         return length
 
     def anneal(self, sync, log_t0, log_ratio):
+        """Выполняет до sync шагов 2-opt с охлаждением и пересчитывает длины маршрутов.
+
+        log_t0 и log_ratio задают логарифм начальной температуры и логарифм
+        отношения конечной температуры к начальной. В конце раунда длины
+        текущего и лучшего маршрутов вычисляются заново по всем рёбрам.
+        """
         n = self.n
         distances = self.distances
         tour = self.tour
@@ -147,6 +160,7 @@ class Chain:
             self.best_energy = self.energy
 
     def adopt(self, length, route):
+        """Заменяет текущий и лучший маршруты, если общий маршрут короче лучшего в цепочке."""
         if length >= self.best_energy:
             return
         self.tour[:] = route
@@ -156,6 +170,7 @@ class Chain:
 
 
 def broadcast_graph(mpi, path):
+    """Читает граф на процессе с рангом 0 и рассылает матрицу расстояний всем процессам."""
     size = array("i", [0])
     if mpi.rank == 0:
         distances = read_matrix(path)
@@ -170,6 +185,11 @@ def broadcast_graph(mpi, path):
 
 
 def run(mpi, options):
+    """Распределяет цепочки по MPI-процессам и печатает итог замера на процессе с рангом 0.
+
+    После каждого раунда процессы находят наименьшую длину и рассылают
+    соответствующий маршрут. В итог замера входит максимальное время среди процессов.
+    """
     rank = mpi.rank
     workers = mpi.size
     n, distances = broadcast_graph(mpi, options.input)
