@@ -96,11 +96,9 @@ Python с MPI показал наибольшее ускорение относ�
 
 ## C MPI и mpi4py на Tornado K40
 
-Обе реализации проверены на четырёх узлах при P от 1 до 112.
-Параметры задачи совпадают с серией Cascade: 2000 городов, 10 млн попыток, 112 цепочек и один замер на точку.
-Линия «Python + MPI» на этих графиках соответствует mpi4py.
+Обе реализации проверены на четырёх узлах при P от 1 до 112. Параметры задачи совпадают с серией Cascade: 2000 городов, 10 млн попыток и 112 цепочек. Линия «Python + MPI» соответствует mpi4py.
 
-[Таблица замеров](results/tornado-k40/benchmarks.csv)
+[Данные C MPI](results/tornado-k40/c-mpi.csv) · [Данные mpi4py](results/tornado-k40/mpi4py.csv) · [Исходные замеры](results/tornado-k40/benchmarks.csv) · [Контрольные замеры](results/c-mpi-diagnostics-9670353/tcp-check.csv)
 
 ![Время C MPI и mpi4py](results/tornado-k40/plots/time.png)
 ![Ускорение C MPI и mpi4py](results/tornado-k40/plots/speedup.png)
