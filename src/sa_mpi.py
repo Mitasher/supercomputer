@@ -1,13 +1,13 @@
+"""Решатель TSP со сменным способом вызова MPI из Python."""
+
 import argparse
 import math
+import os
 import re
 import sys
 from array import array
 
 import numpy as np
-
-from mpi_transport import MpiTransport
-
 
 UINT64_MAX = (1 << 64) - 1
 INT_MAX = np.iinfo(np.intc).max
@@ -238,9 +238,16 @@ def run(mpi, options):
 
 def main():
     options = read_options()
+    backend = os.environ.get("TSP_MPI_BACKEND", "ctypes")
     try:
-        mpi = MpiTransport()
-    except (OSError, RuntimeError) as error:
+        if backend == "mpi4py":
+            from mpi4py_transport import Mpi4pyTransport as Transport
+        elif backend == "ctypes":
+            from mpi_transport import MpiTransport as Transport
+        else:
+            raise RuntimeError(f"Unknown TSP_MPI_BACKEND={backend!r}: expected ctypes or mpi4py")
+        mpi = Transport()
+    except (ImportError, OSError, RuntimeError) as error:
         print(error, file=sys.stderr, flush=True)
         return 1
     try:

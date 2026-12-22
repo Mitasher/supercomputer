@@ -84,8 +84,13 @@ if [[ $selection != all ]]; then
     implementations=("$selection")
     default_output="${default_output%/*}/$selection.csv"
 fi
+export TSP_MPI_BACKEND="${TSP_MPI_BACKEND-ctypes}"
+if [[ $TSP_MPI_BACKEND == mpi4py && ( $selection == all || $selection == py_mpi ) ]]; then
+    default_output="${default_output%.csv}-mpi4py.csv"
+fi
 iters=${TSP_ITERS:-$default_iters}
 sync=${TSP_SYNC:-$default_sync}
+repeats=${TSP_REPEATS:-1}
 t0=${TSP_T0:-$default_t0}
 tend=${TSP_TEND:-$default_tend}
 seed=${TSP_SEED:-42}
@@ -95,6 +100,10 @@ common=(--input "$input" --t0 "$t0" --tend "$tend" --seed "$seed")
 for value in "$iters" "$sync"; do
     [[ $value =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive integer: $value" >&2; exit 2; }
 done
+if [[ ! $repeats =~ ^[1-9][0-9]*$ ]] || [[ $((repeats)) != "$repeats" ]]; then
+    echo "Expected a positive integer for TSP_REPEATS: $repeats" >&2
+    exit 2
+fi
 if (( variants )); then
     variant_dir=${TSP_VARIANT_DIR:-results/variants}
     more_iters=${TSP_VARIANT_ITERS:-$(( iters * 4 ))}
@@ -250,11 +259,14 @@ printf 'Available: threads=%s MPI=%s\nSelected threads: %s\nSelected MPI: %s\n' 
     "$thread_limit" "$mpi_limit" "$threads" "$ranks"
 
 export LC_ALL=C OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-case $selection in
-    all) make ;;
-    pthreads|openmp) make "bin/sa_$selection" ;;
-    c_mpi) make bin/sa_mpi ;;
-    py_mpi) make py_mpi ;;
+case "$selection:$TSP_MPI_BACKEND" in
+    all:mpi4py) make bin/sa_pthreads bin/sa_openmp bin/sa_mpi ;;
+    py_mpi:mpi4py) ;;
+    all:ctypes) make ;;
+    py_mpi:ctypes) make py_mpi ;;
+    pthreads:*|openmp:*) make "bin/sa_$selection" ;;
+    c_mpi:*) make bin/sa_mpi ;;
+    *) echo 'TSP_MPI_BACKEND must be ctypes or mpi4py.' >&2; exit 2 ;;
 esac
 if [[ ! -f $input && $input == tests/data/bench_2000.tsp ]]; then
     "$python" tests/generate_tests.py
@@ -322,7 +334,7 @@ run_solver() {
 
 # Проверяет вывод программы и добавляет замер во временный CSV.
 record_result() {
-    local impl=$1 workers=$2 row
+    local impl=$1 workers=$2 repeat=$3 row
     row=$(run_solver "$impl" "$workers" "${common[@]}" --iters "$iters" --sync "$sync")
     if [[ ! $row =~ $result_pattern || ${BASH_REMATCH[1]} != "$impl" ||
           ${BASH_REMATCH[2]} != "$workers" || ${BASH_REMATCH[3]} != "$cities" ||
@@ -330,9 +342,9 @@ record_result() {
         echo "Unexpected solver output: $row" >&2
         return 1
     fi
-    printf '%s,%s,%s,%s,1,%s,%s,%s,%s,%s,%s,%s\n' "$impl" "$workers" "$cities" "$iters" \
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$impl" "$workers" "$cities" "$iters" "$repeat" \
         "${BASH_REMATCH[5]}" "${BASH_REMATCH[6]}" "$sync" "$t0" "$tend" "$seed" "$chains" >> "$partial"
-    printf '%s repeat=1\n' "$row"
+    printf '%s repeat=%s\n' "$row" "$repeat"
 }
 
 # Выполняет серию замеров, проверяет разброс длин маршрута и сохраняет итоговый CSV.
@@ -342,8 +354,8 @@ run_workload() (
     partial=$(mktemp -- "${output}.XXXXXX")
     trap 'if [[ -f $partial ]]; then echo "Partial benchmark results: $partial" >&2; fi' EXIT
     printf 'impl,procs,n,iters,repeat,best_dist,time_sec,sync,t0,tend,seed,chains\n' > "$partial"
-    printf 'Workload: input=%s iters=%s sync=%s t0=%s tend=%s seed=%s chains=%s output=%s\n' \
-        "$input" "$iters" "$sync" "$t0" "$tend" "$seed" "$chains" "$output"
+    printf 'Workload: input=%s iters=%s sync=%s t0=%s tend=%s seed=%s chains=%s repeats=%s output=%s\n' \
+        "$input" "$iters" "$sync" "$t0" "$tend" "$seed" "$chains" "$repeats" "$output"
 
     for impl in "${implementations[@]}"; do
         case $impl in
@@ -351,7 +363,9 @@ run_workload() (
             c_mpi|py_mpi) counts=("${mpi_counts[@]}") ;;
         esac
         for workers in "${counts[@]}"; do
-            record_result "$impl" "$workers"
+            for ((repeat = 0; repeat < repeats; ++repeat)); do
+                record_result "$impl" "$workers" "$((repeat + 1))"
+            done
         done
     done
     awk -F, '
